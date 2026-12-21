@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Update results</title>
+    <style>
+        :root { font: 1rem/1.5 "Segoe UI", system-ui, sans-serif; color: #202934; background: #f6f8fb; }
+        main { max-width: 40rem; margin: auto; padding: 1.25rem; }
+        h1 { margin: 0 0 1rem; font-size: 1.3rem; }
+        h2 { margin: 0; font-size: 1rem; }
+        p { margin: .3rem 0 0; }
+        section { padding: .9rem 1rem; border-inline-start: .3rem solid; border-radius: .45rem; margin: .85rem 0; }
+        .ok { background: #e6f6ef; border-color: #14754c; }
+        .warning { background: #fff3d8; border-color: #986000; }
+        .error { background: #ffebea; border-color: #ba302c; }
+        .hint { color: #526070; font-size: .9rem; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Update results</h1>
+    <div id="results" role="status"></div>
+    <p class="hint">Use the dialog's close button to return to the grid.</p>
+</main>
+
+<!-- Copy the contents of this script into the command library. -->
+<script id="host-script">
+/**
+ * Confirm a bulk action, recheck saved choices and report each outcome.
+ * @param {Array<{Id:string,TypeName?:string}>} selectedItems Selected row references.
+ * @param {object} control Grid or form to refresh after successful updates.
+ * @param {string} profileKey Key in config.profiles.
+ * @returns {Promise<object|null>} Counts or null when no batch ran.
+ */
+async function updateSelectedRows(selectedItems, control, profileKey) {
+    const config = {
+        table: "your_logic_name_here",
+        column: "your_logic_name_here",
+        resultsResource: "your_logic_name_here",
+        profiles: {
+            first: { title: "Apply first action", allowed: [], warn: [], target: null },
+            second: { title: "Apply second action", allowed: [], warn: [], target: null }
+        }
+    };
+
+    const { table, column, resultsResource, profiles } = config;
+    const rule = Object.prototype.hasOwnProperty.call(profiles, profileKey)
+        ? profiles[profileKey] : null;
+    if ([table, column, resultsResource].some(key => !key.trim() || key === "your_logic_name_here") ||
+        ![table, column].every(key => /^[a-z][a-z0-9_]*$/i.test(key)) ||
+        !rule || !Number.isInteger(rule.target) || !rule.allowed.length ||
+        ![...rule.allowed, ...rule.warn].every(Number.isInteger) ||
+        rule.allowed.some(value => value === rule.target || rule.warn.includes(value))) {
+        await Xrm.Navigation.openAlertDialog({ text: "Configure the command before running it." });
+        return null;
+    }
+    if (!Array.isArray(selectedItems) || !selectedItems.length) {
+        await Xrm.Navigation.openAlertDialog({ text: "Select at least one row." });
+        return null;
+    }
+
+    const ids = new Set();
+    for (const item of selectedItems) {
+        const id = String(item?.Id ?? "").replace(/^\{|\}$/g, "").toLowerCase();
+        if (!/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ||
+            (item.TypeName && item.TypeName !== table)) {
+            await Xrm.Navigation.openAlertDialog({ text: "Check the selected row references." });
+            return null;
+        }
+        ids.add(id);
+    }
+
+    const answer = await Xrm.Navigation.openConfirmDialog({
+        title: rule.title,
+        text: "Apply this change to eligible rows? Selected rows: " + ids.size
+    });
+    if (!answer.confirmed) return null;
+
+    const summary = await processRows();
+    try {
+        if (summary.updated && control?.refresh) await control.refresh();
+        else if (summary.updated && control?.data?.refresh && !control.data.entity?.getIsDirty?.()) {
+            await control.data.refresh(false);
+        }
+    } catch {
+        await Xrm.Navigation.openAlertDialog({ text: "Refresh the view manually to see the changes." });
+    }
+    await openResultDialog(summary);
+    return summary;
+
+    /** Recheck each distinct row before writing. A failed request affects only that row. */
+    async function processRows() {
+        const counts = { updated: 0, skipped: 0, blocked: 0, failed: 0 };
+        for (const id of ids) {
+            try {
+                const row = await Xrm.WebApi.retrieveRecord(table, id, "?$select=" + column);
+                const current = row[column];
+                if (current === undefined) counts.failed++;
+                else if (current === rule.target || rule.warn.includes(current)) counts.skipped++;
+                else if (!rule.allowed.includes(current)) counts.blocked++;
+                else {
+                    await Xrm.WebApi.updateRecord(table, id, { [column]: rule.target });
+                    counts.updated++;
+                }
+            } catch {
+                counts.failed++;
+            }
+        }
+        return counts;
+    }
+
+    /** Send aggregate counts only. Fall back to a native alert if the resource fails. */
+    async function openResultDialog(counts) {
+        try {
+            await Xrm.Navigation.navigateTo({
+                pageType: "webresource",
+                webresourceName: resultsResource,
+                data: JSON.stringify(counts)
+            }, { target: 2, width: 560, height: 520, position: 1 });
+        } catch {
+            await Xrm.Navigation.openAlertDialog({
+                title: "Update results",
+                text: Object.entries(counts).map(([key, value]) => key + ": " + value).join("\n")
+            });
+        }
+    }
+}
+</script>
+
+<script>
+/** Read the dialog data parameter once and accept only nonnegative integer counts. */
+function getResultCounts(search) {
+    const input = new URLSearchParams(search).get("data");
+    if (!input) return null;
+    try {
+        const data = JSON.parse(input);
+        const keys = ["updated", "skipped", "blocked", "failed"];
+        return keys.every(key => Number.isSafeInteger(data?.[key]) && data[key] >= 0) ? data : null;
+    } catch {
+        return null;
+    }
+}
+
+/** Render a result group using plain text rather than markup from the query string. */
+function appendResultCard(container, style, title, description) {
+    const section = document.createElement("section");
+    section.className = style;
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    const message = document.createElement("p");
+    message.textContent = description;
+    section.append(heading, message);
+    container.append(section);
+}
+
+const container = document.getElementById("results");
+const counts = getResultCounts(window.location.search);
+if (counts?.updated) appendResultCard(container, "ok", "Updated · " + counts.updated,
+    "The selected change was saved.");
+if (counts?.skipped) appendResultCard(container, "warning", "Skipped · " + counts.skipped,
+    "These rows already had the target value or met a skip rule.");
+if (counts?.blocked) appendResultCard(container, "warning", "Blocked · " + counts.blocked,
+    "The current choice did not allow this change.");
+if (counts?.failed) appendResultCard(container, "error", "Failed · " + counts.failed,
+    "Some rows could not be read or updated. Review them before retrying.");
+if (!container.childElementCount) appendResultCard(container, "warning", "No results",
+    "Run the command from a grid to see the results.");
+</script>
+</body>
+</html>
