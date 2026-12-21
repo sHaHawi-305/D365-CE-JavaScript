@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Confirm status change</title>
+<style>
+    :root { font: 16px/1.5 system-ui, sans-serif; color: #192d42; background: #fff; }
+    body { max-width: 38rem; margin: auto; padding: clamp(1rem, 5vw, 2rem); }
+    small { color: #126054; font-weight: 650; letter-spacing: .04em; }
+    h1 { font-size: 1.5rem; margin: .5rem 0; }
+    textarea { box-sizing: border-box; display: block; width: 100%; padding: .75rem; font: inherit; }
+    button, textarea { border: 1px solid #718290; border-radius: .375rem; color: inherit; }
+    button { font: inherit; font-weight: 600; padding: .5rem 1rem; background: white; cursor: pointer; }
+    #confirm { background: #10584e; color: white; border-color: transparent; }
+    #back { margin-right: auto; }
+    :focus-visible { outline: 3px solid #287ec0; outline-offset: 3px; }
+    footer { margin-top: 1.5rem; display: flex; gap: .75rem; justify-content: end; flex-wrap: wrap; }
+    [role="alert"] { color: #9c2a22; }
+</style>
+</head>
+<body>
+<main>
+    <small id="step">Status change</small>
+    <h1 id="title">Confirm status change</h1>
+    <p id="summary">Open this dialog from a configured form.</p>
+    <div id="details" hidden>
+        <label for="reason">Reason for pausing (required)</label>
+        <textarea id="reason" rows="3" aria-describedby="error"></textarea>
+    </div>
+    <p id="error" role="alert"></p>
+    <footer>
+        <button id="back" hidden>Back</button>
+        <button id="cancel">Cancel</button>
+        <button id="confirm" disabled>Continue</button>
+    </footer>
+</main>
+
+<!-- Copy just the contents of this script into a form JavaScript resource. -->
+<script id="host-script">
+/**
+ * Confirm pause and resume requests from either Boolean column's OnChange event.
+ * @param {object} executionContext Model-driven form execution context.
+ * @returns {Promise<boolean>} True only after a confirmed change was saved.
+ */
+async function confirmStatusChange(executionContext) {
+    const fields = {
+        pause: "your_logic_name_here",
+        resume: "your_logic_name_here",
+        status: "your_logic_name_here",
+        previous: "your_logic_name_here",
+        reason: "your_logic_name_here"
+    };
+    const dialogResource = "your_logic_name_here";
+    const pausedValue = null; // Required integer choice value.
+    const fixedReturnValue = null; // Leave null to restore the prior status.
+
+    const form = executionContext?.getFormContext?.();
+    const source = executionContext?.getEventSource?.()?.getName?.();
+    const names = Object.values(fields);
+    if (!form || !Number.isInteger(pausedValue) || new Set(names).size !== names.length ||
+        ![fields.pause, fields.resume].includes(source) || [...names, dialogResource].some(name => !name || name === "your_logic_name_here")) {
+        return false;
+    }
+
+    const { pause, resume, status, previous, reason } = Object.fromEntries(
+        Object.entries(fields).map(([key, name]) => [key, form.getAttribute(name)])
+    );
+    const starting = source === fields.pause;
+    const request = starting ? pause : resume;
+    if (request?.getValue() !== true) return false;
+
+    const active = confirmStatusChange.active ??= new WeakSet();
+    const entity = form.data.entity;
+    if (active.has(entity)) return false;
+
+    const initialStatus = status?.getValue();
+    const target = starting ? pausedValue : (fixedReturnValue ?? previous?.getValue());
+    const validChoice = status?.getOptions?.()?.some(item => item.value === target) ?? true;
+    if (!pause || !resume || !reason || !previous || !Number.isInteger(initialStatus) ||
+        !Number.isInteger(target) || !validChoice || target === initialStatus ||
+        (!starting && initialStatus !== pausedValue)) {
+        if (!starting || initialStatus !== pausedValue) request.setValue(false);
+        form.ui.setFormNotification("Check the available statuses and the saved status.", "ERROR", "transition");
+        return false;
+    }
+
+    form.ui.clearFormNotification("transition");
+    const recordId = entity.getId();
+    const snapshot = [pause, resume, status, previous, reason].map(column => [column, column.getValue()]);
+    const blockSave = event => event.getEventArgs().preventDefault();
+    const mode = starting ? "pause" : "resume";
+    let pending = false;
+    let saved = false;
+    let applying = false;
+    let key;
+    active.add(entity);
+
+    try {
+        entity.addOnSave(blockSave);
+        pending = true;
+        // Use one key per invocation so unrelated dialogs cannot consume this result.
+        const id = crypto.randomUUID();
+        key = "status-dialog:" + id;
+        await Xrm.Navigation.navigateTo({
+            pageType: "webresource",
+            webresourceName: dialogResource,
+            data: mode + "|" + id
+        }, {
+            target: 2, position: 1, title: starting ? "Pause record" : "Resume record",
+            width: { value: 580, unit: "px" }, height: { value: 460, unit: "px" }
+        });
+
+        const raw = sessionStorage.getItem(key);
+        sessionStorage.removeItem(key);
+        const result = raw && JSON.parse(raw);
+        const explanation = typeof result?.reason === "string" ? result.reason.trim() : "";
+        if (entity.getId() !== recordId || snapshot.some(([column, value]) => column.getValue() !== value)) {
+            return false;
+        }
+        if (result?.mode !== mode || result.confirmed !== true || (starting && !explanation)) {
+            request.setValue(false);
+            return false;
+        }
+        if (starting && explanation.length > (reason.getMaxLength?.() ?? Infinity)) {
+            request.setValue(false);
+            form.ui.setFormNotification("The reason exceeds the column limit. Try a shorter reason.", "ERROR", "transition");
+            return false;
+        }
+
+        applying = true;
+        previous.setValue(starting ? initialStatus : null);
+        status.setValue(target);
+        reason.setValue(starting ? explanation : null);
+        pause.setValue(starting);
+        resume.setValue(false);
+        entity.removeOnSave(blockSave);
+        pending = false;
+        await form.data.save();
+        saved = true;
+        if (entity.getId() === recordId) {
+            status.fireOnChange();
+            form.ui.setFormNotification(starting ? "Record paused." : "Record resumed.", "INFO", "transition");
+        }
+        return true;
+    } catch {
+        if (entity.getId() === recordId && !saved) {
+            if (applying) {
+                for (const [column, value] of snapshot) column.setValue(value);
+            }
+            if (applying || status.getValue() === initialStatus) request.setValue(false);
+            form.ui.setFormNotification("The change could not be completed. Check the record before retrying.", "ERROR", "transition");
+        }
+        return saved;
+    } finally {
+        active.delete(entity);
+        if (pending) entity.removeOnSave(blockSave);
+        if (key) {
+            try { sessionStorage.removeItem(key); } catch { /* Storage may be disabled. */ }
+        }
+    }
+}
+</script>
+<script>
+(() => {
+    "use strict";
+    const [mode, id] = (new URLSearchParams(location.search).get("data") || "").split("|");
+    const get = id => document.getElementById(id);
+    const confirm = get("confirm");
+    const reason = get("reason");
+    const cancel = get("cancel");
+    const back = get("back");
+    const error = get("error");
+    cancel.onclick = () => window.close();
+    if (!["pause", "resume"].includes(mode) || !/^[a-f0-9-]{36}$/i.test(id || "")) return;
+
+    const starting = mode === "pause";
+    let editing = false;
+
+    /** Switch between the summary and reason entry, preserving any draft. */
+    function render(details) {
+        editing = details;
+        get("step").textContent = starting ? (details ? "Step 2 of 2" : "Step 1 of 2") : "Resume";
+        get("title").textContent = details ? "Why pause this record?" :
+            (starting ? "Pause this record?" : "Resume this record?");
+        get("summary").textContent = starting ?
+            (details ? "The reason will be saved with the record." : "Review the change, then enter a reason.") :
+            "This will exit the paused status and clear the saved reason.";
+        back.hidden = get("details").hidden = !details;
+        error.textContent = "";
+        reason.removeAttribute("aria-invalid");
+        confirm.disabled = false;
+        confirm.textContent = starting ? (details ? "Save and pause" : "Continue") : "Save and resume";
+        (details ? reason : confirm).focus();
+    }
+
+    /** Write a single confirmed result to this tab and close the resource. */
+    function submit() {
+        if (starting && !editing) return render(true);
+        const text = starting ? reason.value.trim() : "";
+        if (starting && !text) {
+            error.textContent = "Enter a reason before continuing.";
+            reason.setAttribute("aria-invalid", "true");
+            reason.focus();
+            return;
+        }
+        try {
+            sessionStorage.setItem("status-dialog:" + id, JSON.stringify({ mode, confirmed: true, reason: text }));
+        } catch {
+            error.textContent = "The response could not be stored. Cancel and check your browser settings.";
+            return;
+        }
+        confirm.disabled = true;
+        window.close();
+    }
+
+    confirm.onclick = submit;
+    back.onclick = () => render(false);
+    reason.oninput = () => {
+        if (reason.value.trim()) {
+            reason.removeAttribute("aria-invalid");
+            error.textContent = "";
+        }
+    };
+    document.addEventListener("keydown", event => {
+        if (event.key === "Escape") {
+            event.preventDefault();
+            window.close();
+        } else if (event.ctrlKey && event.key === "Enter" && editing && !confirm.disabled) {
+            event.preventDefault();
+            submit();
+        }
+    });
+    render(false);
+})();
+</script>
+</body>
+</html>
